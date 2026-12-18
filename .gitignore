@@ -5,7 +5,7 @@ __pycache__/
 .venv/
 venv/
 
-# تقارير مولّدة وعينات فحص محلية — لا تُرفع عينات مشبوهة أبداً
+# Generated reports and local analysis samples - never commit suspicious samples
 report.json
 report.txt
 samples/
@@ -13,7 +13,7 @@ samples/
 *.dll
 *.sys
 
-# نظام التشغيل والمحررات
+# Operating system and editors
 .DS_Store
 Thumbs.db
 .vscode/

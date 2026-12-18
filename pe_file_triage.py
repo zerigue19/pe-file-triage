@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-pe-file-triage — أداة فحص أولي ثابت (static triage) لملفات PE/EXE/DLL.
+pe-file-triage — static triage tool for PE/EXE/DLL files.
 
-المطوّر: Zeraig Amine
-الترخيص: MIT
+Developer: Zeraig Amine
+License: MIT
 
-مبادئ السلامة:
-- لا تُشغّل الأداة الملف المستهدف أبداً، ولا تتصل بأي شبكة.
-- مكتبة Python القياسية فقط.
-- بصمات بالبث (streaming) وحدّ أقصى لحجم الملف وحدود لعدد الأقسام
-  والمكتبات والدوال المستوردة وطول السلاسل النصية، حتى لا تُستنزف
-  الذاكرة بملف مُعدّ خصيصاً لذلك.
-- الواردات اللافتة مؤشرات للفحص اليدوي، وليست حكماً بأن الملف خبيث.
+Safety principles:
+- The tool never executes the target file and makes no network connections.
+- Python standard library only.
+- Streaming hashes, a maximum file size, and limits on the number of sections,
+  imported libraries and functions, and string length, so memory cannot be
+  exhausted by a file crafted for that purpose.
+- Notable imports are indicators for manual review, not a verdict that the file is malicious.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ PROGRAM_NAME = "pe-file-triage"
 DEFAULT_MAX_SIZE_BYTES = 512 * 1024 * 1024  # 512 MiB
 _HASH_CHUNK_SIZE = 1024 * 1024
 _MAX_PE_HEADER_OFFSET = 16 * 1024 * 1024
-_MAX_SECTIONS = 96  # الحد الأقصى في مواصفة PE
+_MAX_SECTIONS = 96  # Maximum allowed by the PE specification
 _MAX_IMPORT_LIBRARIES = 256
 _MAX_IMPORT_FUNCTIONS_PER_LIBRARY = 4096
 _MAX_IMPORT_FUNCTIONS_TOTAL = 20000
@@ -56,7 +56,7 @@ _MACHINE_NAMES = {
 }
 
 _SUBSYSTEM_NAMES = {
-    0: "غير معروف",
+    0: "Unknown",
     1: "Native",
     2: "Windows GUI",
     3: "Windows Console",
@@ -104,74 +104,75 @@ _DATA_DIRECTORY_NAMES = [
     "Reserved",
 ]
 
-# أسماء دوال حساسة/لافتة معروفة. وجودها مؤشر يستحق النظر اليدوي فقط؛
-# كثير من البرامج الشرعية تستخدمها (مثبّتات، أدوات نظام، متصفحات...).
-# المفاتيح بلا لاحقة A/W؛ تُطابَق الدالة كما هي ثم بعد حذف لاحقة A/W.
+# Names of known sensitive/notable functions. Their presence is only an
+# indicator worth manual review; many legitimate programs use them
+# (installers, system tools, browsers...). Keys have no A/W suffix; a function
+# is matched as-is first, then with the A/W suffix stripped.
 _NOTABLE_IMPORTS = {
-    # حقن في عمليات أخرى
-    "VirtualAllocEx": "تخصيص ذاكرة في عملية أخرى (حقن محتمل)",
-    "WriteProcessMemory": "كتابة في ذاكرة عملية أخرى (حقن محتمل)",
-    "ReadProcessMemory": "قراءة ذاكرة عملية أخرى",
-    "CreateRemoteThread": "إنشاء خيط في عملية أخرى (حقن محتمل)",
-    "NtCreateThreadEx": "إنشاء خيط في عملية أخرى (حقن محتمل)",
-    "QueueUserAPC": "حقن APC في خيط عملية أخرى",
-    "SetWindowsHookEx": "تثبيت خطاف نظام (مراقبة/حقن)",
-    "OpenProcess": "فتح مقبض لعملية أخرى",
-    "VirtualProtectEx": "تغيير حماية ذاكرة عملية أخرى",
-    # تنفيذ أوامر/برامج
-    "WinExec": "تنفيذ برنامج خارجي",
-    "ShellExecute": "تنفيذ/فتح عبر واجهة النظام",
-    "ShellExecuteEx": "تنفيذ/فتح عبر واجهة النظام",
-    "CreateProcess": "إنشاء عملية جديدة",
-    "CreateProcessAsUser": "إنشاء عملية بسياق مستخدم آخر",
-    # شبكة وتنزيل
-    "URLDownloadToFile": "تنزيل ملف من رابط",
-    "InternetOpen": "فتح جلسة إنترنت (WinINet)",
-    "InternetOpenUrl": "فتح رابط عبر WinINet",
-    "InternetReadFile": "قراءة بيانات من الإنترنت",
-    "HttpSendRequest": "إرسال طلب HTTP",
-    "WinHttpOpen": "فتح جلسة WinHTTP",
-    "WinHttpSendRequest": "إرسال طلب عبر WinHTTP",
-    "WSAStartup": "تهيئة مقابس الشبكة (Winsock)",
-    "socket": "إنشاء مقبس شبكة",
-    "connect": "اتصال شبكي صادر",
-    # تشفير
-    "CryptEncrypt": "تشفير بيانات (CryptoAPI)",
-    "CryptDecrypt": "فك تشفير بيانات (CryptoAPI)",
-    "BCryptEncrypt": "تشفير بيانات (CNG)",
-    "BCryptDecrypt": "فك تشفير بيانات (CNG)",
-    # تحميل ديناميكي وإخفاء
-    "LoadLibrary": "تحميل مكتبة ديناميكياً",
-    "LoadLibraryEx": "تحميل مكتبة ديناميكياً",
-    "GetProcAddress": "حلّ عنوان دالة ديناميكياً",
-    "VirtualAlloc": "تخصيص ذاكرة (يُستخدم أحياناً لفك التغليف)",
-    "VirtualProtect": "تغيير حماية الذاكرة (يُستخدم أحياناً لفك التغليف)",
-    # مكافحة تحليل/تصحيح
-    "IsDebuggerPresent": "كشف وجود مصحّح أخطاء",
-    "CheckRemoteDebuggerPresent": "كشف وجود مصحّح أخطاء",
-    "NtQueryInformationProcess": "استعلام عن العملية (يُستخدم لكشف التصحيح)",
-    "OutputDebugString": "إخراج تصحيحي (يُستخدم أحياناً لكشف المصحّح)",
-    # استمرارية وتعديل نظام
-    "RegSetValueEx": "كتابة قيمة في السجل (استمرارية محتملة)",
-    "RegCreateKeyEx": "إنشاء مفتاح في السجل",
-    "CreateService": "إنشاء خدمة نظام (استمرارية محتملة)",
-    "StartService": "بدء خدمة نظام",
-    "AdjustTokenPrivileges": "تعديل صلاحيات رمز الوصول",
-    "OpenProcessToken": "فتح رمز وصول عملية",
-    # مراقبة إدخال/شاشة
-    "GetAsyncKeyState": "مراقبة ضغطات المفاتيح (تسجيل مفاتيح محتمل)",
-    "GetKeyboardState": "مراقبة حالة لوحة المفاتيح",
-    "BitBlt": "نسخ بكسلات الشاشة (التقاط شاشة محتمل)",
-    "GetClipboardData": "قراءة الحافظة",
+    # Injection into other processes
+    "VirtualAllocEx": "Allocates memory in another process (possible injection)",
+    "WriteProcessMemory": "Writes to another process's memory (possible injection)",
+    "ReadProcessMemory": "Reads another process's memory",
+    "CreateRemoteThread": "Creates a thread in another process (possible injection)",
+    "NtCreateThreadEx": "Creates a thread in another process (possible injection)",
+    "QueueUserAPC": "Queues an APC into a thread of another process",
+    "SetWindowsHookEx": "Installs a system hook (monitoring/injection)",
+    "OpenProcess": "Opens a handle to another process",
+    "VirtualProtectEx": "Changes memory protection in another process",
+    # Command/program execution
+    "WinExec": "Executes an external program",
+    "ShellExecute": "Executes/opens via the shell",
+    "ShellExecuteEx": "Executes/opens via the shell",
+    "CreateProcess": "Creates a new process",
+    "CreateProcessAsUser": "Creates a process in another user's context",
+    # Network and downloading
+    "URLDownloadToFile": "Downloads a file from a URL",
+    "InternetOpen": "Opens an Internet session (WinINet)",
+    "InternetOpenUrl": "Opens a URL via WinINet",
+    "InternetReadFile": "Reads data from the Internet",
+    "HttpSendRequest": "Sends an HTTP request",
+    "WinHttpOpen": "Opens a WinHTTP session",
+    "WinHttpSendRequest": "Sends a request via WinHTTP",
+    "WSAStartup": "Initializes network sockets (Winsock)",
+    "socket": "Creates a network socket",
+    "connect": "Outbound network connection",
+    # Cryptography
+    "CryptEncrypt": "Encrypts data (CryptoAPI)",
+    "CryptDecrypt": "Decrypts data (CryptoAPI)",
+    "BCryptEncrypt": "Encrypts data (CNG)",
+    "BCryptDecrypt": "Decrypts data (CNG)",
+    # Dynamic loading and hiding
+    "LoadLibrary": "Loads a library dynamically",
+    "LoadLibraryEx": "Loads a library dynamically",
+    "GetProcAddress": "Resolves a function address dynamically",
+    "VirtualAlloc": "Allocates memory (sometimes used for unpacking)",
+    "VirtualProtect": "Changes memory protection (sometimes used for unpacking)",
+    # Anti-analysis/debugging
+    "IsDebuggerPresent": "Detects a debugger",
+    "CheckRemoteDebuggerPresent": "Detects a debugger",
+    "NtQueryInformationProcess": "Queries process information (used for debugger detection)",
+    "OutputDebugString": "Debug output (sometimes used for debugger detection)",
+    # Persistence and system modification
+    "RegSetValueEx": "Writes a registry value (possible persistence)",
+    "RegCreateKeyEx": "Creates a registry key",
+    "CreateService": "Creates a system service (possible persistence)",
+    "StartService": "Starts a system service",
+    "AdjustTokenPrivileges": "Adjusts access token privileges",
+    "OpenProcessToken": "Opens a process access token",
+    # Input/screen monitoring
+    "GetAsyncKeyState": "Monitors keystrokes (possible keylogging)",
+    "GetKeyboardState": "Monitors keyboard state",
+    "BitBlt": "Copies screen pixels (possible screen capture)",
+    "GetClipboardData": "Reads the clipboard",
 }
 
 
 class PeTriageError(Exception):
-    """خطأ متوقّع في فحص ملف (ليس PE، مقطوع، أكبر من الحد...)."""
+    """Expected error while analyzing a file (not a PE, truncated, too large, ...)."""
 
 
 def shannon_entropy(data: bytes) -> float:
-    """إنتروبيا شانون بالبت/بايت لبيانات في الذاكرة (0..8)."""
+    """Shannon entropy in bits per byte for in-memory data (0..8)."""
     if not data:
         return 0.0
     counts = [0] * 256
@@ -192,9 +193,9 @@ def _entropy_from_counts(counts: Sequence[int], total: int) -> float:
 
 
 def hash_file(path: str | Path, chunk_size: int = _HASH_CHUNK_SIZE) -> dict[str, str]:
-    """بصمات SHA256/SHA1/MD5 بمرور واحد بالبث، دون تحميل الملف كاملاً."""
+    """SHA256/SHA1/MD5 hashes in a single streaming pass, without loading the whole file."""
     if chunk_size <= 0:
-        raise ValueError("chunk_size يجب أن يكون أكبر من صفر")
+        raise ValueError("chunk_size must be greater than zero")
     sha256 = hashlib.sha256()
     sha1 = hashlib.sha1()
     md5 = hashlib.md5()
@@ -210,7 +211,7 @@ def hash_file(path: str | Path, chunk_size: int = _HASH_CHUNK_SIZE) -> dict[str,
 
 
 def notable_import_category(function_name: str) -> Optional[str]:
-    """تصنيف الدالة إن كانت لافتة، وإلا None. تُجرَّب اللاحقة A/W أيضاً."""
+    """Category of a function if it is notable, otherwise None. The A/W suffix is also tried."""
     if function_name in _NOTABLE_IMPORTS:
         return _NOTABLE_IMPORTS[function_name]
     if len(function_name) > 1 and function_name[-1] in ("A", "W"):
@@ -219,7 +220,7 @@ def notable_import_category(function_name: str) -> Optional[str]:
 
 
 def _read_at(handle: BinaryIO, offset: int, size: int) -> bytes:
-    """قراءة حتى size بايت من موضع محدد؛ قد تعيد أقل عند نهاية الملف."""
+    """Read up to size bytes at a given offset; may return fewer at end of file."""
     if offset < 0 or size < 0:
         return b""
     handle.seek(offset)
@@ -229,12 +230,12 @@ def _read_at(handle: BinaryIO, offset: int, size: int) -> bytes:
 def _read_exact_at(handle: BinaryIO, offset: int, size: int, what: str) -> bytes:
     data = _read_at(handle, offset, size)
     if len(data) != size:
-        raise PeTriageError(f"الملف مقطوع: تعذّرت قراءة {what} كاملة")
+        raise PeTriageError(f"File is truncated: could not read the full {what}")
     return data
 
 
 def _read_c_string(handle: BinaryIO, offset: int, max_length: int = _MAX_STRING_LENGTH) -> Optional[str]:
-    """قراءة سلسلة ASCII منتهية بصفر، بحدّ أقصى للطول. None عند الفشل."""
+    """Read a NUL-terminated ASCII string with a maximum length. None on failure."""
     raw = _read_at(handle, offset, max_length)
     if not raw:
         return None
@@ -248,7 +249,7 @@ def _read_c_string(handle: BinaryIO, offset: int, max_length: int = _MAX_STRING_
 
 
 def _rva_to_offset(rva: int, sections: list[dict[str, Any]], size_of_headers: int, file_size: int) -> Optional[int]:
-    """تحويل RVA إلى إزاحة داخل الملف، أو None إن لم يقابل بيانات في الملف."""
+    """Convert an RVA to a file offset, or None if it does not map to file data."""
     if rva < 0:
         return None
     if rva < size_of_headers:
@@ -259,14 +260,14 @@ def _rva_to_offset(rva: int, sections: list[dict[str, Any]], size_of_headers: in
         if start <= rva < start + span:
             delta = rva - start
             if delta >= section["raw_size"]:
-                return None  # جزء افتراضي فقط (BSS) بلا بيانات في الملف
+                return None  # Virtual-only part (BSS) with no data in the file
             offset = section["raw_offset"] + delta
             return offset if offset < file_size else None
     return None
 
 
 def _section_entropy(handle: BinaryIO, raw_offset: int, raw_size: int, file_size: int) -> float:
-    """إنتروبيا قسم بالبث على دفعات، على الجزء الموجود فعلاً في الملف."""
+    """Section entropy, streamed in chunks over the part actually present in the file."""
     if raw_size <= 0 or raw_offset >= file_size:
         return 0.0
     remaining = min(raw_size, file_size - raw_offset)
@@ -292,13 +293,13 @@ def _parse_imports(
     is_64bit: bool,
     warnings: list[str],
 ) -> list[dict[str, Any]]:
-    """تحليل جدول الاستيراد (Import Directory) بحدود صارمة للعدد."""
+    """Parse the import directory with strict count limits."""
     imports: list[dict[str, Any]] = []
     if import_rva == 0:
         return imports
     descriptor_offset = _rva_to_offset(import_rva, sections, size_of_headers, file_size)
     if descriptor_offset is None:
-        warnings.append("جدول الاستيراد يشير إلى موضع خارج بيانات الملف؛ تُرك دون تحليل")
+        warnings.append("Import table points outside the file data; left unparsed")
         return imports
 
     thunk_size = 8 if is_64bit else 4
@@ -309,19 +310,19 @@ def _parse_imports(
     for index in range(_MAX_IMPORT_LIBRARIES):
         raw = _read_at(handle, descriptor_offset + index * 20, 20)
         if len(raw) != 20:
-            warnings.append("جدول الاستيراد مقطوع قبل نهايته الطبيعية")
+            warnings.append("Import table is truncated before its natural end")
             break
         original_first_thunk, _stamp, _forwarder, name_rva, first_thunk = struct.unpack("<IIIII", raw)
         if original_first_thunk == 0 and name_rva == 0 and first_thunk == 0:
-            break  # واصف صفري = نهاية الجدول
+            break  # All-zero descriptor = end of table
 
         library_name = None
         name_offset = _rva_to_offset(name_rva, sections, size_of_headers, file_size) if name_rva else None
         if name_offset is not None:
             library_name = _read_c_string(handle, name_offset)
         if library_name is None:
-            library_name = "<اسم مكتبة غير قابل للقراءة>"
-            warnings.append("تعذّرت قراءة اسم إحدى المكتبات المستوردة")
+            library_name = "<unreadable library name>"
+            warnings.append("Could not read the name of one imported library")
 
         functions: list[str] = []
         thunk_rva = original_first_thunk or first_thunk
@@ -329,15 +330,15 @@ def _parse_imports(
             _rva_to_offset(thunk_rva, sections, size_of_headers, file_size) if thunk_rva else None
         )
         if thunk_offset is None:
-            warnings.append(f"جدول دوال المكتبة {library_name} خارج بيانات الملف؛ تُرك دون تحليل")
+            warnings.append(f"Function table of library {library_name} is outside the file data; left unparsed")
         else:
             for entry_index in range(_MAX_IMPORT_FUNCTIONS_PER_LIBRARY):
                 if total_functions >= _MAX_IMPORT_FUNCTIONS_TOTAL:
-                    warnings.append("بلغ عدد الدوال المستوردة الحد الأقصى المسموح؛ أُوقف التحليل عند هذا الحد")
+                    warnings.append("Imported function count reached the maximum allowed; parsing stopped at this limit")
                     break
                 entry_raw = _read_at(handle, thunk_offset + entry_index * thunk_size, thunk_size)
                 if len(entry_raw) != thunk_size:
-                    warnings.append(f"جدول دوال المكتبة {library_name} مقطوع")
+                    warnings.append(f"Function table of library {library_name} is truncated")
                     break
                 (entry_value,) = struct.unpack(thunk_format, entry_raw)
                 if entry_value == 0:
@@ -351,25 +352,25 @@ def _parse_imports(
                 )
                 function_name = None
                 if hint_name_offset is not None:
-                    # أول بايتين هما الـ hint، ثم اسم الدالة
+                    # First two bytes are the hint, then the function name
                     function_name = _read_c_string(handle, hint_name_offset + 2)
-                functions.append(function_name if function_name else "<اسم دالة غير قابل للقراءة>")
+                functions.append(function_name if function_name else "<unreadable function name>")
             else:
                 warnings.append(
-                    f"بلغت دوال المكتبة {library_name} الحد الأقصى المسموح لكل مكتبة"
+                    f"Functions of library {library_name} reached the per-library maximum"
                 )
         imports.append({"library": library_name, "functions": functions})
     else:
-        warnings.append("بلغ عدد المكتبات المستوردة الحد الأقصى المسموح؛ أُوقف التحليل عند هذا الحد")
+        warnings.append("Imported library count reached the maximum allowed; parsing stopped at this limit")
     return imports
 
 
 def parse_pe(path: str | Path) -> dict[str, Any]:
     """
-    تحليل بنية PE لملف واحد وإرجاع قاموس قابل للتسلسل إلى JSON.
+    Parse the PE structure of one file and return a JSON-serializable dict.
 
-    يرفع PeTriageError إن لم يكن الملف PE صالحاً بما يكفي للتحليل،
-    وOSError عند تعذّر القراءة. لا يُشغَّل الملف إطلاقاً.
+    Raises PeTriageError if the file is not a PE valid enough to parse,
+    and OSError if it cannot be read. The file is never executed.
     """
     file_path = Path(path)
     file_size = file_path.stat().st_size
@@ -378,18 +379,18 @@ def parse_pe(path: str | Path) -> dict[str, Any]:
     with open(file_path, "rb") as handle:
         dos_header = _read_at(handle, 0, 64)
         if len(dos_header) < 64 or dos_header[:2] != b"MZ":
-            raise PeTriageError("ليس ملف PE: لا توجد ترويسة MZ في البداية")
+            raise PeTriageError("Not a PE file: no MZ header at the start")
         (pe_offset,) = struct.unpack_from("<i", dos_header, 0x3C)
         if pe_offset < 64 or pe_offset > _MAX_PE_HEADER_OFFSET:
-            raise PeTriageError(f"ليس ملف PE صالحاً: إزاحة ترويسة PE غير معقولة ({pe_offset})")
+            raise PeTriageError(f"Not a valid PE file: unreasonable PE header offset ({pe_offset})")
         if pe_offset + 24 > file_size:
-            raise PeTriageError("الملف مقطوع: ترويسة PE خارج حدود الملف")
+            raise PeTriageError("File is truncated: PE header is beyond the end of the file")
 
-        signature = _read_exact_at(handle, pe_offset, 4, "توقيع PE")
+        signature = _read_exact_at(handle, pe_offset, 4, "PE signature")
         if signature != b"PE\x00\x00":
-            raise PeTriageError("ليس ملف PE: توقيع PE\\0\\0 غير موجود")
+            raise PeTriageError("Not a PE file: PE\\0\\0 signature not found")
 
-        coff = _read_exact_at(handle, pe_offset + 4, 20, "ترويسة COFF")
+        coff = _read_exact_at(handle, pe_offset + 4, 20, "COFF header")
         (
             machine,
             section_count,
@@ -401,14 +402,14 @@ def parse_pe(path: str | Path) -> dict[str, Any]:
         ) = struct.unpack("<HHIIIHH", coff)
 
         if section_count > _MAX_SECTIONS:
-            raise PeTriageError(f"عدد الأقسام غير معقول ({section_count})؛ رُفض التحليل")
+            raise PeTriageError(f"Unreasonable section count ({section_count}); parsing refused")
         if optional_header_size == 0:
-            raise PeTriageError("لا توجد ترويسة اختيارية (Optional Header)؛ يبدو ملف كائنات لا ملفاً تنفيذياً")
+            raise PeTriageError("No optional header; this looks like an object file, not an executable")
 
         optional_offset = pe_offset + 24
-        optional = _read_exact_at(handle, optional_offset, optional_header_size, "الترويسة الاختيارية")
+        optional = _read_exact_at(handle, optional_offset, optional_header_size, "optional header")
         if len(optional) < 2:
-            raise PeTriageError("الترويسة الاختيارية قصيرة جداً")
+            raise PeTriageError("Optional header is too short")
         (magic,) = struct.unpack_from("<H", optional, 0)
         if magic == 0x10B:
             pe_format, is_64bit = "PE32", False
@@ -417,11 +418,11 @@ def parse_pe(path: str | Path) -> dict[str, Any]:
             pe_format, is_64bit = "PE32+", True
             min_optional_size, directories_offset, number_of_dirs_offset = 112, 112, 108
         elif magic == 0x107:
-            raise PeTriageError("صيغة ROM image غير مدعومة في هذه الأداة")
+            raise PeTriageError("ROM image format is not supported by this tool")
         else:
-            raise PeTriageError(f"قيمة Magic غير معروفة في الترويسة الاختيارية: 0x{magic:04X}")
+            raise PeTriageError(f"Unknown magic value in the optional header: 0x{magic:04X}")
         if optional_header_size < min_optional_size:
-            raise PeTriageError("الترويسة الاختيارية أقصر من الحد الأدنى لصيغتها")
+            raise PeTriageError("Optional header is shorter than the minimum for its format")
 
         (entry_point_rva,) = struct.unpack_from("<I", optional, 16)
         if is_64bit:
@@ -445,12 +446,12 @@ def parse_pe(path: str | Path) -> dict[str, Any]:
         while len(directories) < 16:
             directories.append((0, 0))
 
-        # --- الأقسام ---
+        # --- Sections ---
         section_table_offset = optional_offset + optional_header_size
         sections: list[dict[str, Any]] = []
         for section_index in range(section_count):
             raw_section = _read_exact_at(
-                handle, section_table_offset + section_index * 40, 40, f"ترويسة القسم رقم {section_index + 1}"
+                handle, section_table_offset + section_index * 40, 40, f"header of section {section_index + 1}"
             )
             name = raw_section[:8].split(b"\x00")[0].decode("ascii", errors="replace").strip()
             virtual_size, virtual_address, raw_size, raw_offset = struct.unpack_from(
@@ -459,16 +460,16 @@ def parse_pe(path: str | Path) -> dict[str, Any]:
             (section_characteristics,) = struct.unpack_from("<I", raw_section, 36)
             truncated = raw_size > 0 and raw_offset + raw_size > file_size
             if truncated:
-                warnings.append(f"القسم {name or section_index + 1} مقطوع: بياناته تتجاوز نهاية الملف")
+                warnings.append(f"Section {name or section_index + 1} is truncated: its data extends beyond the end of the file")
             entropy = _section_entropy(handle, raw_offset, raw_size, file_size)
             if raw_size > 0 and entropy >= _HIGH_ENTROPY_THRESHOLD:
                 warnings.append(
-                    f"إنتروبيا القسم {name or section_index + 1} مرتفعة ({entropy:.2f})؛ "
-                    "قد يشير ذلك إلى تغليف/ضغط/تشفير، وقد يكون طبيعياً في بيانات مضغوطة"
+                    f"Section {name or section_index + 1} has high entropy ({entropy:.2f}); "
+                    "this may indicate packing/compression/encryption, and can also be normal for compressed data"
                 )
             sections.append(
                 {
-                    "name": name if name else f"<قسم {section_index + 1}>",
+                    "name": name if name else f"<section {section_index + 1}>",
                     "virtual_address": virtual_address,
                     "virtual_size": virtual_size,
                     "raw_offset": raw_offset,
@@ -479,9 +480,9 @@ def parse_pe(path: str | Path) -> dict[str, Any]:
                 }
             )
         if section_count == 0:
-            warnings.append("لا توجد أقسام في الملف؛ بنية غير معتادة لملف تنفيذي")
+            warnings.append("The file has no sections; an unusual structure for an executable")
 
-        # --- الاستيرادات ---
+        # --- Imports ---
         import_rva, _import_size = directories[1]
         imports = _parse_imports(
             handle, import_rva, sections, size_of_headers, file_size, is_64bit, warnings
@@ -499,19 +500,19 @@ def parse_pe(path: str | Path) -> dict[str, Any]:
                         }
                     )
 
-        # --- توقيع Authenticode: وجود جدول الشهادات فقط ---
-        # ملاحظة: قيمة "RVA" في هذا المدخل هي إزاحة ملف فعلياً، لا RVA.
+        # --- Authenticode signature: certificate table presence only ---
+        # Note: the "RVA" value in this entry is actually a file offset, not an RVA.
         cert_offset, cert_size = directories[4]
         cert_present = cert_offset > 0 and cert_size > 0
         cert_valid_range = bool(
             cert_present and cert_size >= 8 and cert_offset + cert_size <= file_size
         )
         if cert_present and not cert_valid_range:
-            warnings.append("جدول الشهادات (Authenticode) موجود لكن نطاقه خارج حدود الملف أو قصير جداً")
+            warnings.append("Certificate table (Authenticode) is present but its range is outside the file or too short")
         if not cert_present:
-            warnings.append("لا يوجد جدول شهادات Authenticode؛ الملف غير موقّع (أو أُزيل توقيعه)")
+            warnings.append("No Authenticode certificate table; the file is unsigned (or its signature was removed)")
 
-        # --- الـ overlay: بيانات بعد آخر قسم، باستثناء جدول الشهادات ---
+        # --- Overlay: data after the last section, excluding the certificate table ---
         header_end = section_table_offset + section_count * 40
         claimed_data_end = max([size_of_headers, header_end] + [
             section["raw_offset"] + section["raw_size"]
@@ -528,8 +529,8 @@ def parse_pe(path: str | Path) -> dict[str, Any]:
         overlay_size = max(0, overlay_size)
         if overlay_size > 0:
             warnings.append(
-                f"يوجد overlay بحجم {overlay_size} بايت بعد نهاية الأقسام "
-                "(قد يكون بيانات مرفقة شرعية كأرشيف ذاتي الاستخراج، وقد يستحق الفحص)"
+                f"An overlay of {overlay_size} bytes exists after the end of the sections "
+                "(it may be legitimate appended data such as a self-extracting archive, and may be worth inspecting)"
             )
 
     timestamp_utc: Optional[str] = None
@@ -541,7 +542,7 @@ def parse_pe(path: str | Path) -> dict[str, Any]:
         except (OverflowError, OSError, ValueError):
             timestamp_utc = None
     if timestamp_raw == 0:
-        warnings.append("الطابع الزمني في الترويسة صفر؛ شائع في البناءات القابلة لإعادة الإنتاج")
+        warnings.append("Header timestamp is zero; common in reproducible builds")
 
     non_empty_directories = [
         {
@@ -557,7 +558,7 @@ def parse_pe(path: str | Path) -> dict[str, Any]:
         "format": pe_format,
         "type": "DLL" if characteristics & 0x2000 else "EXE",
         "machine_code": machine,
-        "architecture": _MACHINE_NAMES.get(machine, f"غير معروفة (0x{machine:04X})"),
+        "architecture": _MACHINE_NAMES.get(machine, f"Unknown (0x{machine:04X})"),
         "characteristics": characteristics,
         "timestamp_raw": timestamp_raw,
         "timestamp_utc": timestamp_utc,
@@ -566,7 +567,7 @@ def parse_pe(path: str | Path) -> dict[str, Any]:
         "size_of_image": size_of_image,
         "size_of_headers": size_of_headers,
         "subsystem_code": subsystem_code,
-        "subsystem": _SUBSYSTEM_NAMES.get(subsystem_code, f"غير معروف ({subsystem_code})"),
+        "subsystem": _SUBSYSTEM_NAMES.get(subsystem_code, f"Unknown ({subsystem_code})"),
         "dll_characteristics": [
             name for flag, name in sorted(_DLL_CHARACTERISTIC_NAMES.items())
             if dll_characteristics & flag
@@ -580,7 +581,7 @@ def parse_pe(path: str | Path) -> dict[str, Any]:
             "offset": cert_offset if cert_present else None,
             "size": cert_size if cert_present else None,
             "valid_range": cert_valid_range,
-            "note": "الفحص لوجود جدول الشهادات فقط؛ لا يتحقق من صحة التوقيع تشفيرياً ولا من هوية الموقّع",
+            "note": "Checks only for the presence of the certificate table; does not cryptographically verify the signature or the signer identity",
         },
         "overlay": {
             "present": overlay_size > 0,
@@ -594,9 +595,9 @@ def parse_pe(path: str | Path) -> dict[str, Any]:
 
 def analyze_file(path: str | Path, max_size_bytes: int = DEFAULT_MAX_SIZE_BYTES) -> dict[str, Any]:
     """
-    فحص ملف واحد وإرجاع نتيجة موحّدة لا ترفع استثناءات متوقّعة:
-    عند أي فشل (غير موجود، أكبر من الحد، ليس PE...) يُملأ حقل error
-    وتبقى البصمات موجودة متى أمكن حسابها.
+    Analyze one file and return a uniform result that raises no expected
+    exceptions: on any failure (missing, over the size limit, not a PE, ...)
+    the error field is filled and hashes remain present whenever computable.
     """
     file_path = Path(path)
     result: dict[str, Any] = {
@@ -610,14 +611,14 @@ def analyze_file(path: str | Path, max_size_bytes: int = DEFAULT_MAX_SIZE_BYTES)
     }
     try:
         if not file_path.is_file():
-            result["error"] = "الملف غير موجود أو ليس ملفاً عادياً"
+            result["error"] = "File does not exist or is not a regular file"
             return result
         size = file_path.stat().st_size
         result["size_bytes"] = size
         if size > max_size_bytes:
             result["error"] = (
-                f"حجم الملف ({size} بايت) يتجاوز الحد الأقصى المسموح "
-                f"({max_size_bytes} بايت)؛ ارفع الحد بـ --max-size-mb إن كنت متأكداً"
+                f"File size ({size} bytes) exceeds the maximum allowed size "
+                f"({max_size_bytes} bytes); raise the limit with --max-size-mb if you are sure"
             )
             return result
         result["hashes"] = hash_file(file_path)
@@ -626,118 +627,123 @@ def analyze_file(path: str | Path, max_size_bytes: int = DEFAULT_MAX_SIZE_BYTES)
     except PeTriageError as exc:
         result["error"] = str(exc)
     except OSError as exc:
-        result["error"] = f"خطأ في قراءة الملف: {exc}"
+        result["error"] = f"Error reading the file: {exc}"
     return result
 
 
 def analyze_files(
     paths: Iterable[str | Path], max_size_bytes: int = DEFAULT_MAX_SIZE_BYTES
 ) -> list[dict[str, Any]]:
-    """فحص عدة ملفات؛ فشل ملف واحد لا يوقف الباقي."""
+    """Analyze several files; one file failing does not stop the rest."""
     return [analyze_file(path, max_size_bytes=max_size_bytes) for path in paths]
 
 
 def _format_size(size_bytes: Optional[int]) -> str:
     if size_bytes is None:
-        return "غير معروف"
+        return "unknown"
     if size_bytes < 1024:
-        return f"{size_bytes} بايت"
+        return f"{size_bytes} bytes"
     if size_bytes < 1024 * 1024:
-        return f"{size_bytes} بايت ({size_bytes / 1024:.1f} KiB)"
-    return f"{size_bytes} بايت ({size_bytes / (1024 * 1024):.2f} MiB)"
+        return f"{size_bytes} bytes ({size_bytes / 1024:.1f} KiB)"
+    return f"{size_bytes} bytes ({size_bytes / (1024 * 1024):.2f} MiB)"
 
 
 def render_text_report(results: Sequence[dict[str, Any]]) -> str:
-    """تقرير نصي عربي لنتائج الفحص."""
+    """English text report for analysis results."""
     lines: list[str] = [
-        f"=== {PROGRAM_NAME} {__version__} — فحص أولي ثابت لملفات PE ===",
-        f"المطوّر: {DEVELOPER}",
-        "ملاحظة: فحص ثابت فقط؛ لا يُشغَّل الملف المستهدف. المؤشرات اللافتة ليست حكماً بأن الملف خبيث.",
+        f"=== {PROGRAM_NAME} {__version__} — static triage for PE files ===",
+        f"Developer: {DEVELOPER}",
+        "Note: static analysis only; the target file is never executed. Notable indicators are not a verdict that the file is malicious.",
         "",
     ]
     for position, result in enumerate(results):
         if position:
             lines.append("-" * 70)
-        lines.append(f"الملف: {result['file']}")
-        lines.append(f"الحجم: {_format_size(result['size_bytes'])}")
+        lines.append(f"File: {result['file']}")
+        lines.append(f"Size: {_format_size(result['size_bytes'])}")
         hashes = result.get("hashes")
         if hashes:
             lines.append(f"SHA256: {hashes['sha256']}")
             lines.append(f"SHA1  : {hashes['sha1']}")
             lines.append(f"MD5   : {hashes['md5']}")
         if result.get("error"):
-            lines.append(f"النتيجة: تعذّر التحليل كملف PE — {result['error']}")
+            lines.append(f"Result: could not be parsed as a PE file — {result['error']}")
             lines.append("")
             continue
 
         pe = result["pe"]
-        lines.append(f"النوع: {pe['type']} | الصيغة: {pe['format']} | المعمارية: {pe['architecture']}")
+        lines.append(f"Type: {pe['type']} | Format: {pe['format']} | Architecture: {pe['architecture']}")
         lines.append(
-            f"نقطة الدخول (RVA): 0x{pe['entry_point_rva']:X} | "
-            f"قاعدة الصورة: 0x{pe['image_base']:X} | النظام الفرعي: {pe['subsystem']}"
+            f"Entry point (RVA): 0x{pe['entry_point_rva']:X} | "
+            f"Image base: 0x{pe['image_base']:X} | Subsystem: {pe['subsystem']}"
         )
         lines.append(
-            "الطابع الزمني للترويسة: "
-            + (pe["timestamp_utc"] if pe["timestamp_utc"] else f"خام={pe['timestamp_raw']} (غير قابل للعرض كتاريخ)")
+            "Header timestamp: "
+            + (pe["timestamp_utc"] if pe["timestamp_utc"] else f"raw={pe['timestamp_raw']} (cannot be displayed as a date)")
         )
         if pe["dll_characteristics"]:
-            lines.append("خصائص الحماية (DllCharacteristics): " + "، ".join(pe["dll_characteristics"]))
+            lines.append("Protection flags (DllCharacteristics): " + ", ".join(pe["dll_characteristics"]))
         else:
-            lines.append("خصائص الحماية (DllCharacteristics): لا شيء مُعلن (لا ASLR/NX/CFG)")
+            lines.append("Protection flags (DllCharacteristics): none declared (no ASLR/NX/CFG)")
 
         auth = pe["authenticode"]
         if auth["present"]:
-            state = "نطاقه داخل الملف" if auth["valid_range"] else "نطاقه غير صالح"
+            state = "range within file" if auth["valid_range"] else "invalid range"
             lines.append(
-                f"توقيع Authenticode: جدول شهادات موجود عند الإزاحة {auth['offset']} "
-                f"بحجم {auth['size']} بايت ({state}). {auth['note']}."
+                f"Authenticode signature: certificate table present at offset {auth['offset']} "
+                f"with size {auth['size']} bytes ({state}). {auth['note']}."
             )
         else:
-            lines.append("توقيع Authenticode: غير موجود (الملف غير موقّع)")
+            lines.append("Authenticode signature: not present (file is unsigned)")
 
         overlay = pe["overlay"]
         if overlay["present"]:
             lines.append(
-                f"Overlay: موجود، {overlay['size_bytes']} بايت بدءاً من الإزاحة {overlay['offset']} "
-                "(بعد نهاية الأقسام، باستثناء جدول الشهادات)"
+                f"Overlay: present, {overlay['size_bytes']} bytes starting at offset {overlay['offset']} "
+                "(after the end of the sections, excluding the certificate table)"
             )
         else:
-            lines.append("Overlay: لا يوجد")
+            lines.append("Overlay: none")
 
-        lines.append(f"الأقسام ({pe['section_count']}):")
+        lines.append(f"Sections ({pe['section_count']}):")
         if pe["sections"]:
-            lines.append("  الاسم        RVA        الحجم الافتراضي  الحجم الخام  الإنتروبيا")
+            lines.append("  Name         RVA        Virtual size   Raw size    Entropy")
             for section in pe["sections"]:
-                marker = "  [مقطوع]" if section["truncated"] else ""
+                marker = "  [truncated]" if section["truncated"] else ""
                 lines.append(
                     f"  {section['name']:<12} 0x{section['virtual_address']:08X} "
                     f"{section['virtual_size']:>12} {section['raw_size']:>12} "
                     f"{section['entropy']:>10.2f}{marker}"
                 )
         else:
-            lines.append("  (لا أقسام)")
+            lines.append("  (no sections)")
 
         total_functions = sum(len(lib["functions"]) for lib in pe["imports"])
-        lines.append(f"المكتبات المستوردة ({len(pe['imports'])} مكتبة، {total_functions} دالة):")
+        library_word = "library" if len(pe["imports"]) == 1 else "libraries"
+        function_word = "function" if total_functions == 1 else "functions"
+        lines.append(
+            f"Imported libraries ({len(pe['imports'])} {library_word}, "
+            f"{total_functions} {function_word}):"
+        )
         if pe["imports"]:
             for library in pe["imports"]:
                 functions = library["functions"]
-                preview = "، ".join(functions[:12])
+                preview = ", ".join(functions[:12])
                 if len(functions) > 12:
-                    preview += f" ... (+{len(functions) - 12} أخرى؛ القائمة الكاملة في JSON)"
-                lines.append(f"  {library['library']} ({len(functions)}): {preview if preview else '(بلا دوال مقروءة)'}")
+                    preview += f" ... (+{len(functions) - 12} more; full list in JSON)"
+                lines.append(f"  {library['library']} ({len(functions)}): {preview if preview else '(no readable functions)'}")
         else:
-            lines.append("  (لا استيرادات مقروءة)")
+            lines.append("  (no readable imports)")
 
-        lines.append(f"واردات لافتة ({len(pe['notable_imports'])}) — مؤشرات للفحص اليدوي، لا حكم:")
+        lines.append(f"Notable imports ({len(pe['notable_imports'])}) — indicators for manual review, not a verdict:")
         if pe["notable_imports"]:
             for item in pe["notable_imports"]:
                 lines.append(f"  ! {item['library']} -> {item['function']}: {item['category']}")
         else:
-            lines.append("  (لا شيء من القائمة المعروفة)")
+            lines.append("  (none from the known list)")
 
         if pe["warnings"]:
-            lines.append("تنبيهات:")
+            lines.append("Warnings:")
             for warning in pe["warnings"]:
                 lines.append(f"  * {warning}")
         lines.append("")
@@ -748,32 +754,32 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=PROGRAM_NAME,
         description=(
-            "فحص أولي ثابت (static triage) لملفات PE/EXE/DLL: بصمات، معمارية، "
-            "أقسام وإنتروبيا، overlay، وجود توقيع Authenticode، واستيرادات لافتة. "
-            "لا يُشغَّل الملف المستهدف أبداً ولا توجد أي اتصالات شبكية."
+            "Static triage for PE/EXE/DLL files: hashes, architecture, "
+            "sections and entropy, overlay, Authenticode signature presence, and notable imports. "
+            "The target file is never executed and there are no network connections."
         ),
         epilog=(
-            f"المطوّر: {DEVELOPER} | أمثلة: {PROGRAM_NAME} app.exe | "
+            f"Developer: {DEVELOPER} | Examples: {PROGRAM_NAME} app.exe | "
             f"{PROGRAM_NAME} --json a.exe b.dll | {PROGRAM_NAME} --json --out report.json app.exe | "
-            "رمز الخروج: 0 إن حُلّلت كل الملفات كـ PE، و1 إن فشل أي ملف."
+            "Exit code: 0 if every file parsed as PE, 1 if any file failed."
         ),
     )
-    parser.add_argument("files", nargs="+", metavar="FILE", help="ملف PE واحد أو أكثر (EXE/DLL)")
-    parser.add_argument("--json", action="store_true", help="إخراج JSON بدل التقرير النصي العربي")
-    parser.add_argument("--out", metavar="PATH", help="كتابة التقرير إلى ملف بدل الطباعة على الشاشة")
+    parser.add_argument("files", nargs="+", metavar="FILE", help="one or more PE files (EXE/DLL)")
+    parser.add_argument("--json", action="store_true", help="output JSON instead of the text report")
+    parser.add_argument("--out", metavar="PATH", help="write the report to a file instead of printing it")
     parser.add_argument(
         "--max-size-mb",
         type=int,
         default=DEFAULT_MAX_SIZE_BYTES // (1024 * 1024),
         metavar="MB",
-        help="الحد الأقصى لحجم كل ملف بالميبي بايت (الافتراضي: 512)",
+        help="maximum size of each file in mebibytes (default: 512)",
     )
     parser.add_argument("--version", action="version", version=f"{PROGRAM_NAME} {__version__} — {DEVELOPER}")
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    # على Windows قد تكون ترميزات وحدة التحكم غير UTF-8؛ نطلب UTF-8 صراحة.
+    # On Windows the console encoding may not be UTF-8; request UTF-8 explicitly.
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
@@ -785,7 +791,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_argument_parser()
     args = parser.parse_args(argv)
     if args.max_size_mb <= 0 or args.max_size_mb > 4096:
-        parser.error("--max-size-mb يجب أن يكون بين 1 و4096")
+        parser.error("--max-size-mb must be between 1 and 4096")
 
     results = analyze_files(args.files, max_size_bytes=args.max_size_mb * 1024 * 1024)
 
@@ -799,9 +805,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         try:
             Path(args.out).write_text(report, encoding="utf-8", newline="\n")
         except OSError as exc:
-            print(f"خطأ: تعذّرت كتابة التقرير إلى {args.out}: {exc}", file=sys.stderr)
+            print(f"Error: could not write the report to {args.out}: {exc}", file=sys.stderr)
             return 1
-        print(f"كُتب التقرير إلى: {args.out}")
+        print(f"Report written to: {args.out}")
     else:
         sys.stdout.write(report)
 

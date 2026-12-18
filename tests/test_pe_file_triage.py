@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-اختبارات pe-file-triage — المطوّر: Zeraig Amine
+Tests for pe-file-triage — Developer: Zeraig Amine
 
-تُبنى ملفات PE تركيبية صغيرة برمجياً هنا (ترويسة MZ وPE وقسم واحد
-وجدول استيراد حقيقي البنية)، فلا حاجة لأي ملف تنفيذي خارجي.
-التشغيل من جذر المشروع:  python -m unittest discover -s tests -v
+Small synthetic PE files are built programmatically here (MZ and PE headers,
+one section, and a structurally real import table), so no external executable is needed.
+Run from the project root:  python -m unittest discover -s tests -v
 """
 
 from __future__ import annotations
@@ -35,9 +35,9 @@ def build_synthetic_pe(
     section_fill: bytes | None = None,
 ) -> Path:
     """
-    بناء ملف PE تركيبي صغير صالح البنية:
-    قسم .rdata واحد عند RVA 0x1000 يحوي جدول استيراد لمكتبة
-    KERNEL32.dll بدوال VirtualAllocEx وCreateFileW وURLDownloadToFileW.
+    Build a small, structurally valid synthetic PE file:
+    One .rdata section at RVA 0x1000 containing an import table for
+    KERNEL32.dll with VirtualAllocEx, CreateFileW, and URLDownloadToFileW.
     """
     pe_offset = 0x80
     optional_size = 240 if is_64bit else 224
@@ -46,20 +46,20 @@ def build_synthetic_pe(
     section_raw_size = 0x200
     section_rva = 0x1000
 
-    # --- محتوى القسم وجدول الاستيراد ---
+    # --- Section contents and import table ---
     section = bytearray(section_raw_size)
     if section_fill:
         for i in range(section_raw_size):
             section[i] = section_fill[i % len(section_fill)]
-    # واصف استيراد واحد ثم واصف صفري
+    # One import descriptor, then an all-zero descriptor
     struct.pack_into("<IIIII", section, 0x00, 0x1040, 0, 0, 0x1080, 0x1060)
     struct.pack_into("<IIIII", section, 0x14, 0, 0, 0, 0, 0)
-    # جدولا ILT وIAT: ثلاث دوال ثم صفر منهي
+    # ILT and IAT tables: three functions, then a terminating zero
     thunk_format = "<QQQQ" if is_64bit else "<IIII"
     thunk_values = (0x1090, 0x10B0, 0x10D0, 0)
     struct.pack_into(thunk_format, section, 0x40, *thunk_values)
     struct.pack_into(thunk_format, section, 0x60, *thunk_values)
-    # اسم المكتبة وأسماء الدوال (hint بايتان ثم الاسم)
+    # Library name and function names (two hint bytes, then the name)
     section[0x80:0x80 + 13] = b"KERNEL32.dll\x00"
     for offset, name in (
         (0x90, b"VirtualAllocEx\x00"),
@@ -69,7 +69,7 @@ def build_synthetic_pe(
         struct.pack_into("<H", section, offset, 0)
         section[offset + 2:offset + 2 + len(name)] = name
 
-    # --- الترويسة الاختيارية ---
+    # --- Optional header ---
     optional = bytearray(optional_size)
     struct.pack_into("<H", optional, 0, 0x20B if is_64bit else 0x10B)
     struct.pack_into("<I", optional, 16, section_rva)  # AddressOfEntryPoint
@@ -86,9 +86,9 @@ def build_synthetic_pe(
     number_of_dirs_offset = 108 if is_64bit else 92
     directories_offset = 112 if is_64bit else 96
     struct.pack_into("<I", optional, number_of_dirs_offset, 16)
-    # مدخل الاستيراد (1)
+    # Import entry (1)
     struct.pack_into("<II", optional, directories_offset + 1 * 8, section_rva, 40)
-    # مدخل الشهادات (4): إزاحة ملف وحجم، لا RVA
+    # Certificate entry (4): a file offset and size, not an RVA
     certificate_bytes = b""
     if certificate:
         certificate_offset = section_raw_offset + section_raw_size + len(overlay)
@@ -98,7 +98,7 @@ def build_synthetic_pe(
             certificate_offset, len(certificate_bytes),
         )
 
-    # --- ترويسة COFF والقسم ---
+    # --- COFF header and section ---
     characteristics = 0x0002 | 0x0020 | (0x2000 if dll else 0)
     coff = struct.pack(
         "<HHIIIHH", machine, 1, 1_700_000_000, 0, 0, optional_size, characteristics
@@ -109,7 +109,7 @@ def build_synthetic_pe(
         section_raw_size, section_raw_offset, 0, 0, 0, 0, 0x40000040,
     )
 
-    # --- ترويسة DOS ---
+    # --- DOS header ---
     dos = bytearray(pe_offset)
     dos[0:2] = b"MZ"
     struct.pack_into("<i", dos, 0x3C, pe_offset)
@@ -210,7 +210,7 @@ class SyntheticPeTests(unittest.TestCase):
         self.assertTrue(pe["authenticode"]["present"])
         self.assertTrue(pe["authenticode"]["valid_range"])
         self.assertEqual(pe["authenticode"]["size"], 16)
-        # الـ overlay هو الثمانية بايتات فقط؛ جدول الشهادات لا يُحسب منه
+        # The overlay is only the eight bytes; the certificate table is not counted in it
         self.assertEqual(pe["overlay"]["size_bytes"], 8)
 
     def test_high_entropy_section(self):
@@ -238,7 +238,7 @@ class SyntheticPeTests(unittest.TestCase):
         truncated = self.tmp / "truncated.exe"
         data = bytearray(64)
         data[0:2] = b"MZ"
-        struct.pack_into("<i", data, 0x3C, 0x400)  # ترويسة PE خارج الملف
+        struct.pack_into("<i", data, 0x3C, 0x400)  # PE header beyond the end of the file
         truncated.write_bytes(bytes(data))
         with self.assertRaises(triage.PeTriageError):
             triage.parse_pe(truncated)
@@ -247,12 +247,12 @@ class SyntheticPeTests(unittest.TestCase):
         target = build_synthetic_pe(self.tmp / "big.exe")
         result = triage.analyze_file(target, max_size_bytes=16)
         self.assertFalse(result["is_pe"])
-        self.assertIn("يتجاوز الحد الأقصى", result["error"])
+        self.assertIn("exceeds the maximum allowed size", result["error"])
         self.assertIsNone(result["hashes"])
 
         missing = triage.analyze_file(self.tmp / "does-not-exist.exe")
         self.assertFalse(missing["is_pe"])
-        self.assertIn("غير موجود", missing["error"])
+        self.assertIn("does not exist", missing["error"])
 
 
 class ReportAndCliTests(unittest.TestCase):
@@ -264,13 +264,13 @@ class ReportAndCliTests(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def test_text_report_arabic_with_disclaimer(self):
+    def test_text_report_english_with_disclaimer(self):
         report = triage.render_text_report([triage.analyze_file(self.sample)])
         self.assertIn("Zeraig Amine", report)
         self.assertIn("VirtualAllocEx", report)
-        self.assertIn("مؤشرات للفحص اليدوي، لا حكم", report)
-        self.assertIn("غير موقّع", report)
-        self.assertIn("Overlay: موجود", report)
+        self.assertIn("indicators for manual review, not a verdict", report)
+        self.assertIn("unsigned", report)
+        self.assertIn("Overlay: present", report)
 
     def test_result_is_json_serializable(self):
         payload = json.dumps(triage.analyze_file(self.sample), ensure_ascii=False)
@@ -290,7 +290,7 @@ class ReportAndCliTests(unittest.TestCase):
             exit_code = triage.main(["--json", str(self.sample), str(self.sample)])
         self.assertEqual(exit_code, 0)
         decoded = json.loads(stdout.getvalue())
-        self.assertIsInstance(decoded, list)  # عدة ملفات => قائمة
+        self.assertIsInstance(decoded, list)  # Multiple files => a list
         self.assertEqual(len(decoded), 2)
 
         out_path = self.tmp / "report.json"
@@ -307,7 +307,7 @@ class ReportAndCliTests(unittest.TestCase):
         with contextlib.redirect_stdout(stdout):
             exit_code = triage.main([str(target)])
         self.assertEqual(exit_code, 1)
-        self.assertIn("تعذّر التحليل", stdout.getvalue())
+        self.assertIn("could not be parsed as a PE file", stdout.getvalue())
 
 
 if __name__ == "__main__":
