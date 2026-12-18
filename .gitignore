@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# تقارير مولّدة وعينات فحص محلية — لا تُرفع عينات مشبوهة أبداً
+report.json
+report.txt
+samples/
+*.exe
+*.dll
+*.sys
+
+# نظام التشغيل والمحررات
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
